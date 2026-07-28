@@ -6,6 +6,7 @@ import (
 
 	"github.com/DOME-Marketplace/tmfclient"
 	"github.com/DOME-Marketplace/tmfclient/api"
+	"github.com/DOME-Marketplace/tmfclient/config"
 )
 
 func main() {
@@ -14,7 +15,7 @@ func main() {
 	if len(os.Args) > 1 {
 		configPath = os.Args[1]
 	}
-	config, err := tmfclient.LoadConfig(configPath)
+	config, err := config.LoadConfig(configPath)
 	if err != nil {
 		fmt.Println("Error loading config:", err)
 		return
@@ -27,7 +28,7 @@ func main() {
 	}
 
 	// Create a productOffering
-	productOffering, err := api.NewTMFObjectMapFromBytes("productOffering", []byte(`{
+	productOffering, err := api.NewTMFObjectMapFromBytes(api.ProductOffering, []byte(`{
 		"name": "productOffering",
 		"version": "1.0.0",
 		"description": "ProductOffering",
@@ -47,6 +48,16 @@ func main() {
 	fmt.Printf("ProductOffering %s created successfully\n", createdObject.ID())
 	fmt.Println(createdObject)
 
+	// Get the object
+	retrievedObject, err := client.TMFGetOne(api.ProductOffering, createdObject.ID(), nil)
+	if err != nil {
+		fmt.Println("Error getting productOffering:", err)
+		return
+	}
+
+	fmt.Printf("ProductOffering %s retrieved successfully\n", retrievedObject.ID())
+	fmt.Println(retrievedObject)
+
 	// Delete the object
 	err = client.TMFDeleteOne(api.ProductOffering, createdObject.ID(), nil)
 	if err != nil {
@@ -56,16 +67,16 @@ func main() {
 
 	fmt.Println("ProductOffering deleted successfully")
 
-	// objects, error := client.TMFGetList(api.ProductOffering, nil, 0, 0, nil, nil)
-	// if error != nil {
-	// 	fmt.Println("Error getting objects:", error)
-	// 	return
-	// }
+	objects, error := client.TMFGetList(api.ProductOffering, nil, 0, 0, nil, nil)
+	if error != nil {
+		fmt.Println("Error getting objects:", error)
+		return
+	}
 
-	// fmt.Println("Client created successfully")
-	// fmt.Println("Objects retrieved:", len(objects))
-	// for _, obj := range objects {
-	// 	fmt.Println(obj)
-	// }
+	fmt.Println("Client created successfully")
+	fmt.Println("Objects retrieved:", len(objects))
+	for _, obj := range objects {
+		fmt.Println(obj)
+	}
 
 }

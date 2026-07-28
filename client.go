@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/DOME-Marketplace/tmfclient/api"
+	"github.com/DOME-Marketplace/tmfclient/config"
 	"github.com/DOME-Marketplace/tmfclient/internal/crypto"
+	"github.com/DOME-Marketplace/tmfclient/token"
 	"github.com/hesusruiz/utils/errl"
 )
 
@@ -27,7 +29,7 @@ type TMFClient struct {
 	did               string
 	privateKey        *ecdsa.PrivateKey
 	accessToken       string
-	openidConfig      *OpenIDConfig
+	openidConfig      *config.OpenIDConfig
 	tmForumURL        string
 	httpClient        *http.Client
 }
@@ -38,17 +40,17 @@ const schemaLocation = "https://raw.githubusercontent.com/DOME-Marketplace/tmf-a
 // @param config: The configuration for the Client.
 // @return *Client: The Client.
 // @return error: An error if the Client cannot be created.
-func New(config *Config) (*TMFClient, error) {
+func New(cfg *config.Config) (*TMFClient, error) {
 
 	// Get the Machine Credential from the file
-	credential, err := os.ReadFile(config.MachineCredentialFile)
+	credential, err := os.ReadFile(cfg.MachineCredentialFile)
 	if err != nil {
 		return nil, errl.Errorf("error reading machine credential: %w", err)
 	}
 	machineCredential := strings.TrimSpace(string(credential))
 
 	// Get the private key from the file
-	privateKeyBytes, err := os.ReadFile(config.PrivateKeyFile)
+	privateKeyBytes, err := os.ReadFile(cfg.PrivateKeyFile)
 	if err != nil {
 		return nil, errl.Errorf("error reading private key: %w", err)
 	}
@@ -76,21 +78,21 @@ func New(config *Config) (*TMFClient, error) {
 		return nil, errl.Errorf("error deriving did:key from private key: %w", err)
 	}
 
-	if didKey != config.MyDidkey {
+	if didKey != cfg.MyDidkey {
 		return nil, errl.Errorf("the private key does not correspond to the did:key in the configuration")
 	}
 
-	openidConfig, err := NewOpenIDConfig(config.VerifierServer)
+	openidConfig, err := config.NewOpenIDConfig(cfg.VerifierServer)
 	if err != nil {
 		return nil, err
 	}
 
 	// Get an access token from the Verifier server
-	accessToken, err := TokenRequest(context.TODO(),
+	accessToken, err := token.TokenRequest(context.TODO(),
 		openidConfig.TokenEndpoint,
 		machineCredential,
-		config.MyDidkey,
-		config.VerifierServer,
+		cfg.MyDidkey,
+		cfg.VerifierServer,
 		privateKey, nil)
 	if err != nil {
 		return nil, err
@@ -104,10 +106,10 @@ func New(config *Config) (*TMFClient, error) {
 	c := &TMFClient{
 		openidConfig:      openidConfig,
 		machineCredential: machineCredential,
-		did:               config.MyDidkey,
+		did:               cfg.MyDidkey,
 		privateKey:        privateKey,
 		accessToken:       accessToken,
-		tmForumURL:        config.TMForumBaseURL,
+		tmForumURL:        cfg.TMForumBaseURL,
 		httpClient:        httpClient,
 	}
 
@@ -117,7 +119,7 @@ func New(config *Config) (*TMFClient, error) {
 
 // TMFDeleteOne sends a DELETE request to the remote server.
 func (c *TMFClient) TMFDeleteOne(resourceName string, id string, headers map[string]string) error {
-	path, err := ExternalUpstreamTMFPath(resourceName)
+	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
 		return errl.Errorf("failed to get path prefix: %w", err)
 	}
@@ -144,7 +146,7 @@ func (c *TMFClient) TMFDeleteOne(resourceName string, id string, headers map[str
 // @return error: An error if the request fails.
 func (c *TMFClient) TMFGetOne(resourceName string, id string, headers map[string]string) (api.TMFObjectMap, error) {
 
-	path, err := ExternalUpstreamTMFPath(resourceName)
+	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
 		return nil, errl.Errorf("failed to get path prefix: %w", err)
 	}
@@ -211,7 +213,7 @@ func (c *TMFClient) TMFGetList(
 
 	// Build the base path including parameters for the request to the remote server
 	// The path is terminated with '&' or '?' because we will add the paging parameters later
-	basePath, err := ExternalUpstreamTMFPath(resourceName)
+	basePath, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
 		return nil, errl.Errorf("failed to get path prefix: %w", err)
 	}
@@ -297,7 +299,7 @@ func (c *TMFClient) TMFCreate(objMap api.TMFObjectMap, headers map[string]string
 		return nil, []error{errl.Errorf("failed to marshall object: %w", err)}
 	}
 
-	path, err := ExternalUpstreamTMFPath(resourceName)
+	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
 		return nil, []error{errl.Errorf("failed to get path: %w", err)}
 	}
@@ -368,7 +370,7 @@ func (c *TMFClient) TMFPatch(patchMap api.TMFObjectMap, headers map[string]strin
 		return nil, []error{errl.Errorf("failed to marshall object: %w", err)}
 	}
 
-	path, err := ExternalUpstreamTMFPath(resourceName)
+	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	path = fmt.Sprintf("%s/%s", path, id)
 
 	resp, responseBody, err := c.do("PATCH", path, requestBody, headers)

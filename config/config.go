@@ -1,4 +1,4 @@
-package tmfclient
+package config
 
 import (
 	"os"
