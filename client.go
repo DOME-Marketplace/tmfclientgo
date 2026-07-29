@@ -286,9 +286,9 @@ func (c *TMFClient) TMFGetList(
 
 func (c *TMFClient) TMFCreate(objMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, []error) {
 
-	resourceName := objMap.Name()
+	resourceName := objMap.Type()
 	if resourceName == "" {
-		return nil, []error{errl.Errorf("resource name is required")}
+		return nil, []error{errl.Errorf("object type is required")}
 	}
 
 	// Make sure the object has "@schemaLocation" attribute set
@@ -350,16 +350,14 @@ func (c *TMFClient) TMFCreate(objMap api.TMFObjectMap, headers map[string]string
 
 // TMFPatch updates an existing TMF object with the specified fields.
 // It returns the updated object and a list of errors if any.
-func (c *TMFClient) TMFPatch(patchMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, []error) {
+func (c *TMFClient) TMFPatch(id string, resourceName string, patchMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, []error) {
 
-	id := patchMap.ID()
 	if id == "" {
 		return nil, []error{errl.Errorf("object ID is required for patch")}
 	}
 
-	resourceName := patchMap.Name()
 	if resourceName == "" {
-		return nil, []error{errl.Errorf("resource name is required")}
+		return nil, []error{errl.Errorf("object type is required")}
 	}
 
 	// Make sure the object has "@schemaLocation" attribute set

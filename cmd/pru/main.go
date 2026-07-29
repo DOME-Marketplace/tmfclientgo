@@ -29,9 +29,9 @@ func main() {
 
 	// Create a productOffering
 	productOffering, err := api.NewTMFObjectMapFromBytes(api.ProductOffering, []byte(`{
-		"name": "productOffering",
+		"name": "Test Product Offering",
 		"version": "1.0.0",
-		"description": "ProductOffering",
+		"description": "This is a test product offering",
 		"lifecycleStatus": "active"
 	}`))
 	if err != nil {

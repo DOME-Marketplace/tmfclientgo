@@ -1,6 +1,10 @@
 package config
 
-import "github.com/hesusruiz/utils/errl"
+import (
+	"strings"
+
+	"github.com/hesusruiz/utils/errl"
+)
 
 var GeneratedDefaultResourceToPathPrefix = map[string]string{
 	"agreement":                  "/tmf-api/agreementManagement/v4/agreement",
@@ -54,6 +58,11 @@ var GeneratedDefaultResourceToPathPrefix = map[string]string{
 func ExternalUpstreamTMFPath(resourceName string) (string, error) {
 	if pathPrefix, exists := GeneratedDefaultResourceToPathPrefix[resourceName]; exists {
 		return pathPrefix, nil
+	}
+	for k, v := range GeneratedDefaultResourceToPathPrefix {
+		if strings.EqualFold(k, resourceName) {
+			return v, nil
+		}
 	}
 	return "", errl.Errorf("unknown object type: %s", resourceName)
 }
