@@ -24,9 +24,10 @@ import (
 // Parameters:
 //   - tokenEndpoint: The URL of the OAuth 2.0 Token Endpoint.
 //   - machineCredential: The raw Verifiable Credential (VC) string.
-//   - didkey: The DID of the client used for identification (client_id).
+//   - didkey: The unique identifier of the client used for identification (client_id).
 //   - verifierURL: The audience URL for the assertion.
 //   - privateKey: The ECDSA private key for signing the assertion.
+//   - client: The HTTP client to use for the request. If nil, http.DefaultClient is used.
 func TokenRequest(
 	ctx context.Context,
 	tokenEndpoint string,
@@ -93,7 +94,7 @@ func TokenRequest(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode > 399 {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= 300 {
 		fmt.Println("Error calling Token Endpoint:", resp.Status, req.Host, req.URL.String())
 		fmt.Println("Token Request Body: ", theBody)
 		return "", errl.Errorf("error calling Token Endpoint: %v", resp.Status)
@@ -170,6 +171,13 @@ func NewCliAssertion(learCredential string, didkey string, verifierURL string, p
 
 }
 
+// setRegisteredClaims adds the common registered claims to the provided claims object.
+// Parameters:
+//   - claims: The claims to set.
+//   - issuer: The issuer of the token.
+//   - subject: The subject of the token.
+//   - audience: The audience of the token.
+//   - duration: The duration of the token.
 func setRegisteredClaims(claims *jwt.RegisteredClaims, issuer, subject, audience string, duration time.Duration) {
 	now := time.Now().UTC()
 	claims.Issuer = issuer
@@ -184,8 +192,13 @@ func setRegisteredClaims(claims *jwt.RegisteredClaims, issuer, subject, audience
 
 // VPToken represents the structure for the inner JWT claims, containing the Verifiable Presentation.
 type VPToken struct {
+	// The standard JWT claims.
 	jwt.RegisteredClaims
-	VP    VP     `json:"vp"`
+
+	// The Verifiable Presentation.
+	VP VP `json:"vp"`
+
+	// The nonce.
 	Nonce string `json:"nonce,omitempty"`
 }
 
@@ -212,12 +225,12 @@ func (o *VP) String() string {
 
 // NewVPToken creates a signed JWT containing a Verifiable Presentation (VP).
 // This JWT is then encoded and placed within the 'vp_token' claim of the outer Client Assertion.
-func NewVPToken(vcStringToken string, didkey string, privateKey *ecdsa.PrivateKey, verifierSBX string) (string, error) {
+func NewVPToken(vcStringToken string, didkey string, privateKey *ecdsa.PrivateKey, verifierURL string) (string, error) {
 	if !strings.HasPrefix(didkey, "did:key:") {
 		return "", errl.Errorf("didkey must start with 'did:key:'")
 	}
-	if verifierSBX == "" {
-		return "", errl.Errorf("verifierSBX cannot be empty")
+	if verifierURL == "" {
+		return "", errl.Errorf("verifierURL cannot be empty")
 	}
 
 	// 1. Construct the Verifiable Presentation object
@@ -239,7 +252,7 @@ func NewVPToken(vcStringToken string, didkey string, privateKey *ecdsa.PrivateKe
 		Nonce: GenerateNonce(),
 	}
 
-	setRegisteredClaims(&claims.RegisteredClaims, didkey, didkey, verifierSBX, time.Hour)
+	setRegisteredClaims(&claims.RegisteredClaims, didkey, didkey, verifierURL, time.Hour)
 
 	// 3. Generate and sign the inner token using ES256
 	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)

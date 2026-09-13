@@ -6,19 +6,18 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-type Config struct {
-
-	// The DID key of the issuer.
-	MyDidkey string `yaml:"mydidkey,omitempty"`
-
-	// The path to the private key file corresponding to the didKey, which must be placed in a secure place.
-	PrivateKeyFile string `yaml:"privateKeyFile,omitempty"`
-
-	// The path to the machine credential file, which must be placed in a secure place.
+type IdentityConfig struct {
+	Name                  string `yaml:"name,omitempty"`
+	Didkey                string `yaml:"didkey,omitempty"`
+	PrivateKeyFile        string `yaml:"privateKeyFile,omitempty"`
 	MachineCredentialFile string `yaml:"machineCredentialFile,omitempty"`
+}
+
+type Config struct {
+	Identities []IdentityConfig `yaml:"identities,omitempty"`
 
 	// The verifier URL.
-	VerifierServer string `yaml:"verifierServer,omitempty"`
+	VerifierURL string `yaml:"verifierURL,omitempty"`
 
 	// The issuer credential issuance URL.
 	CredentialIssuancePath string `yaml:"credentialIssuancePath,omitempty"`

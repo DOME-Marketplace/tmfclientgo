@@ -1,7 +1,9 @@
-privateKeyFile: "secrets/sbx/sbx_didkey_priv.txt"
-machineCredentialFile: "secrets/sbx/sbx_lear_credential_machine.txt"
-mydidkey: "did:key:zDnaeajw3FmMgsGJxWggMLbXFgr7yoeTBKBsPAdErbLpSFLZt"
+identities:
+  - name: "customer1"
+    didkey: "did:key:zDnaeajw3FmMgsGJxWggMLbXFgr7yoeTBKBsPAdErbLpSFLZt"
+    privateKeyFile: "secrets/sbx/admin/sbx_didkey_priv.txt"
+    machineCredentialFile: "secrets/sbx/admin/sbx_lear_credential_machine.txt"
 
-verifierServer: "https://verifier.dome-marketplace-sbx.org"
+verifierURL: "https://verifier.dome-marketplace-sbx.org"
 credentialIssuancePath: "https://issuer.dome-marketplace-sbx.org/vci/v1/issuances"
-tmforumBaseUrl: "https://tmf.mycredential.eu"
+tmforumBaseUrl: "https://tmf.sbx.evidenceledger.eu"

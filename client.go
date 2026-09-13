@@ -1,14 +1,13 @@
 package tmfclient
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -22,25 +21,34 @@ import (
 	"github.com/DOME-Marketplace/tmfclient/internal/crypto"
 	"github.com/DOME-Marketplace/tmfclient/token"
 	"github.com/hesusruiz/utils/errl"
+	"resty.dev/v3"
 )
 
-type TMFClient struct {
+type Identity struct {
+	name              string
 	machineCredential string
 	did               string
 	privateKey        *ecdsa.PrivateKey
 	accessToken       string
-	openidConfig      *config.OpenIDConfig
-	tmForumURL        string
-	httpClient        *http.Client
 }
 
-const schemaLocation = "https://raw.githubusercontent.com/DOME-Marketplace/tmf-api/refs/heads/main/DOME/ExternallyBilled.schema.json"
+func (i *Identity) AccessToken() string {
+	return i.accessToken
+}
 
-// NewClient creates a new Client.
-// @param config: The configuration for the Client.
-// @return *Client: The Client.
-// @return error: An error if the Client cannot be created.
-func New(cfg *config.Config) (*TMFClient, error) {
+func (i *Identity) Name() string {
+	return i.name
+}
+
+func (i *Identity) Did() string {
+	return i.did
+}
+
+func (i *Identity) PrivateKey() *ecdsa.PrivateKey {
+	return i.privateKey
+}
+
+func NewIdentity(cfg *config.IdentityConfig, openidConfig *config.OpenIDConfig, verifierURL string) (*Identity, error) {
 
 	// Get the Machine Credential from the file
 	credential, err := os.ReadFile(cfg.MachineCredentialFile)
@@ -78,39 +86,77 @@ func New(cfg *config.Config) (*TMFClient, error) {
 		return nil, errl.Errorf("error deriving did:key from private key: %w", err)
 	}
 
-	if didKey != cfg.MyDidkey {
+	if didKey != cfg.Didkey {
 		return nil, errl.Errorf("the private key does not correspond to the did:key in the configuration")
-	}
-
-	openidConfig, err := config.NewOpenIDConfig(cfg.VerifierServer)
-	if err != nil {
-		return nil, err
 	}
 
 	// Get an access token from the Verifier server
 	accessToken, err := token.TokenRequest(context.TODO(),
 		openidConfig.TokenEndpoint,
 		machineCredential,
-		cfg.MyDidkey,
-		cfg.VerifierServer,
+		cfg.Didkey,
+		verifierURL,
 		privateKey, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	// Create a new http client with a timeout
-	httpClient := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
-	c := &TMFClient{
-		openidConfig:      openidConfig,
+	return &Identity{
+		name:              cfg.Name,
 		machineCredential: machineCredential,
-		did:               cfg.MyDidkey,
+		did:               cfg.Didkey,
 		privateKey:        privateKey,
 		accessToken:       accessToken,
-		tmForumURL:        cfg.TMForumBaseURL,
-		httpClient:        httpClient,
+	}, nil
+
+}
+
+type TMFClient struct {
+	identities   map[string]*Identity
+	openidConfig *config.OpenIDConfig
+	tmForumURL   string
+	restyClient  *resty.Client
+}
+
+func (c *TMFClient) Identities() map[string]*Identity {
+	return c.identities
+}
+
+// NewClient creates a new TMFClient.
+// @param config: The configuration for the TMFClient.
+// @return *TMFClient.
+// @return error: An error if the TMFClient cannot be created.
+func New(cfg *config.Config) (*TMFClient, error) {
+
+	// get the openid config from the verifier
+	openidConfig, err := config.NewOpenIDConfig(cfg.VerifierURL)
+	if err != nil {
+		return nil, err
+	}
+
+	// create a map of identities, with their names as keys
+	identities := make(map[string]*Identity, len(cfg.Identities))
+	for _, identityConfig := range cfg.Identities {
+		identity, err := NewIdentity(&identityConfig, openidConfig, cfg.VerifierURL)
+		if err != nil {
+			return nil, errl.Errorf("error creating identity '%s': %w", identityConfig.Name, err)
+		}
+		identities[identity.name] = identity
+	}
+
+	// Create a new Resty client with timeout, basic retry, and circuit breaking configuration
+	restyClient := resty.New().
+		SetTimeout(10 * time.Second).
+		SetRetryCount(3).
+		SetRetryWaitTime(500 * time.Millisecond).
+		SetRetryMaxWaitTime(3 * time.Second).
+		SetCircuitBreaker(resty.NewCircuitBreakerCount(5, 1, 30*time.Second))
+
+	c := &TMFClient{
+		openidConfig: openidConfig,
+		tmForumURL:   cfg.TMForumBaseURL,
+		restyClient:  restyClient,
+		identities:   identities,
 	}
 
 	return c, nil
@@ -118,54 +164,58 @@ func New(cfg *config.Config) (*TMFClient, error) {
 }
 
 // TMFDeleteOne sends a DELETE request to the remote server.
-func (c *TMFClient) TMFDeleteOne(resourceName string, id string, headers map[string]string) error {
+// @param identityName: The name of the identity to use for the request.
+// @param resourceName: The name of the resource to delete.
+// @param id: The ID of the resource to delete.
+// @param headers: Optional headers to include in the request. The authentication header is added automatically.
+// @return int: The status code of the response.
+// @return error: An error if the request fails.
+func (c *TMFClient) TMFDeleteOne(identityName string, resourceName string, id string, headers map[string]string) (int, error) {
+
 	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
-		return errl.Errorf("failed to get path prefix: %w", err)
+		return -1, errl.Errorf("failed to get path prefix: %w", err)
 	}
 	path = fmt.Sprintf("%s/%s", path, id)
-	resp, body, err := c.do("DELETE", path, nil, headers)
+	resp, body, err := c.do(identityName, "DELETE", path, nil, headers)
 	if err != nil {
-		return errl.Errorf("remote server returned error: %w", err)
+		return -1, errl.Errorf("remote server returned error: %w", err)
 	}
 
-	if resp.StatusCode >= 300 || resp.StatusCode < 200 {
-		slog.Error("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode), slog.String("response_body", string(body)), slog.String("path", path))
-		return errl.Errorf("remote server returned status %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode() >= 300 || resp.StatusCode() < 200 {
+		return resp.StatusCode(), errl.Errorf("remote server returned status %d: %s", resp.StatusCode(), string(body))
 	}
 
-	return nil
+	return resp.StatusCode(), nil
 
 }
 
 // TMFGetOne sends a GET request to the remote server to retrieve a single object of a specific type.
 // @param resourceName: The name of the resource type to retrieve.
 // @param id: The ID of the resource to retrieve.
-// @param headers: The headers to send with the request.
+// @param headers: The headers to send with the request. The authentication header is added automatically.
 // @return api.TMFObjectMap: The object retrieved from the remote server.
 // @return error: An error if the request fails.
-func (c *TMFClient) TMFGetOne(resourceName string, id string, headers map[string]string) (api.TMFObjectMap, error) {
+func (c *TMFClient) TMFGetOne(identityName string, resourceName string, id string, headers map[string]string) (api.TMFObjectMap, int, error) {
 
 	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
-		return nil, errl.Errorf("failed to get path prefix: %w", err)
+		return nil, -1, errl.Errorf("failed to get path prefix: %w", err)
 	}
 	path = fmt.Sprintf("%s/%s", path, id)
 
-	resp, responseBody, err := c.do("GET", path, nil, headers)
+	resp, responseBody, err := c.do(identityName, "GET", path, nil, headers)
 	if err != nil {
-		return nil, errl.Errorf("remote server returned error: %w", err)
+		return nil, -1, errl.Errorf("remote server returned error: %w", err)
 	}
 
-	if resp.StatusCode >= 300 || resp.StatusCode < 200 {
-		slog.Error("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode), slog.String("response_body", string(responseBody)), slog.String("path", path))
-
-		return nil, errl.Errorf("remote server returned status %d: %s", resp.StatusCode, string(responseBody))
+	if resp.StatusCode() >= 300 || resp.StatusCode() < 200 {
+		return nil, resp.StatusCode(), errl.Errorf("remote server returned status %d: %s", resp.StatusCode(), string(responseBody))
 	}
 
 	obj, err := api.NewTMFObjectMapFromBytes(resourceName, responseBody)
 	if err != nil {
-		return nil, errl.Errorf("failed to bind request body: %w", err)
+		return nil, resp.StatusCode(), errl.Errorf("failed to bind request body: %w", err)
 	}
 
 	validation := obj.Validate(resourceName)
@@ -174,12 +224,11 @@ func (c *TMFClient) TMFGetOne(resourceName string, id string, headers map[string
 		for _, vErr := range validation.Errors {
 			err := errl.Errorf("validation error on field '%s': %s (code: %s)", vErr.Field, vErr.Message, vErr.Code)
 			errs = append(errs, err)
-			slog.Error("validation error", slog.String("error", err.Error()))
 		}
-		return nil, errl.Errorf("validation failed: %v", errs)
+		return nil, resp.StatusCode(), errors.Join(errs...)
 	}
 
-	return obj, nil
+	return obj, resp.StatusCode(), nil
 
 }
 
@@ -191,14 +240,24 @@ type processObject func(obj api.TMFObjectMap) (api.TMFObjectMap, bool, error)
 
 // TMFGetList retrieves a list of TMF objects from the remote server.
 // It does not perform any validation of the objects, but delegates it to the processObject callback provided by the caller.
+// @param identityName: The name of the identity to use for the request.
+// @param resourceName: The name of the resource type to retrieve.
+// @param queryParams: The query parameters to send to the remote server.
+// @param pageSize: The number of objects to retrieve per page.
+// @param pageOffset: The offset of the first object to retrieve.
+// @param headers: The headers to send with the request. The authentication header is added automatically.
+// @param processObject: A callback function to process each object retrieved from the remote server.
+// @return []api.TMFObjectMap: The list of objects retrieved from the remote server.
+// @return error: An error if the request fails.
 func (c *TMFClient) TMFGetList(
+	identityName string,
 	resourceName string,
 	queryParams url.Values,
 	pageSize int,
 	pageOffset int,
 	headers map[string]string,
 	processObject processObject,
-) ([]api.TMFObjectMap, error) {
+) ([]api.TMFObjectMap, int, error) {
 
 	var baseParams string
 
@@ -215,7 +274,7 @@ func (c *TMFClient) TMFGetList(
 	// The path is terminated with '&' or '?' because we will add the paging parameters later
 	basePath, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
-		return nil, errl.Errorf("failed to get path prefix: %w", err)
+		return nil, -1, errl.Errorf("failed to get path prefix: %w", err)
 	}
 	if baseParams != "" {
 		basePath += "?" + baseParams + "&"
@@ -228,18 +287,18 @@ func (c *TMFClient) TMFGetList(
 
 	slog.Debug("sending request to remote", "path", path)
 
-	resp, body, err := c.do("GET", path, nil, headers)
+	resp, body, err := c.do(identityName, "GET", path, nil, headers)
 	if err != nil {
-		return nil, errl.Errorf("remote server returned error: %w", err)
+		return nil, -1, errl.Errorf("remote server returned error: %w", err)
 	}
 
 	// Check the content type of the response and return an error if it is not JSON
-	if !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
-		return nil, errl.Errorf("remote server returned non-JSON content type: %s", resp.Header.Get("Content-Type"))
+	if !strings.Contains(resp.Header().Get("Content-Type"), "application/json") {
+		return nil, resp.StatusCode(), errl.Errorf("remote server returned non-JSON content type: %s", resp.Header().Get("Content-Type"))
 	}
 
-	if resp.StatusCode >= 300 {
-		slog.Error("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode), slog.String("response_body", string(body)), slog.String("path", path))
+	if resp.StatusCode() >= 300 {
+		slog.Debug("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode()), slog.String("response_body", string(body)), slog.String("path", path))
 
 		var errMsgs []string
 		var errorResponse map[string]any
@@ -253,71 +312,77 @@ func (c *TMFClient) TMFGetList(
 		}
 
 		if len(errMsgs) > 0 {
-			return nil, errl.Errorf("remote server returned status %d: %s", resp.StatusCode, strings.Join(errMsgs, ", "))
+			return nil, resp.StatusCode(), errl.Errorf("remote server returned status %d: %s", resp.StatusCode(), strings.Join(errMsgs, ", "))
 		}
 
-		return nil, errl.Errorf("remote server returned status %d: %s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode(), errl.Errorf("remote server returned status %d: %s", resp.StatusCode(), string(body))
 	}
 
 	var objects []api.TMFObjectMap
 	if err := json.Unmarshal(body, &objects); err != nil {
-		return nil, errl.Errorf("remote server returned invalid JSON: %w", err)
+		return nil, resp.StatusCode(), errl.Errorf("remote server returned invalid JSON: %w", err)
 	}
 
 	// Process each object with the user-supplied logic
 	var cont bool
 	if processObject != nil {
+		var errs []error
 		for i := range objects {
 			objects[i], cont, err = processObject(objects[i])
 			// In case of error we just log it and continue with the next object
 			if err != nil {
-				err = errl.Error(err)
-				slog.Error("processing object", "object_id", objects[i].ID(), "error", err)
+				err := errl.Errorf("processing object %s with error %w", objects[i].ID(), err)
+				slog.Debug("processing object", "object_id", objects[i].ID(), "error", err)
+				errs = append(errs, err)
 			}
 			// If the user wants to stop processing, we return the objects retrieved so far
 			if !cont {
-				return objects, nil
+				return objects, resp.StatusCode(), nil
 			}
 		}
 	}
 
-	return objects, nil
+	return objects, resp.StatusCode(), nil
 }
 
-func (c *TMFClient) TMFCreate(objMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, []error) {
+// TMFCreate creates a new object. It returns no errors if the TMF server did not return an error, and the
+// returned object passed some basic validations.
+// @param identityName: The name of the identity to use for the request.
+// @param objMap: The object to create.
+// @param headers: The headers to send with the request. The authentication header is added automatically.
+// @return api.TMFObjectMap: The object created by the remote server.
+// @return error: An error if the request fails.
+func (c *TMFClient) TMFCreate(identityName string, objMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, int, error) {
 
 	resourceName := objMap.Type()
 	if resourceName == "" {
-		return nil, []error{errl.Errorf("object type is required")}
+		return nil, -1, errl.Errorf("object type is required")
 	}
-
-	// Make sure the object has "@schemaLocation" attribute set
-	objMap["@schemaLocation"] = schemaLocation
 
 	requestBody, err := json.Marshal(objMap)
 	if err != nil {
-		return nil, []error{errl.Errorf("failed to marshall object: %w", err)}
+		return nil, -1, errl.Errorf("failed to marshall object: %w", err)
 	}
 
 	path, err := config.ExternalUpstreamTMFPath(resourceName)
 	if err != nil {
-		return nil, []error{errl.Errorf("failed to get path: %w", err)}
+		return nil, -1, errl.Errorf("failed to get path: %w", err)
 	}
 
-	resp, responseBody, err := c.do("POST", path, requestBody, headers)
+	resp, responseBody, err := c.do(identityName, "POST", path, requestBody, headers)
 	if err != nil {
-		return nil, []error{errl.Errorf("remote server returned error: %w", err)}
+		return nil, -1, errl.Errorf("remote server returned error: %w", err)
 	}
 
-	if resp.StatusCode != http.StatusCreated {
-		slog.Error("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode), slog.String("response_body", string(responseBody)), slog.String("path", path))
+	if resp.StatusCode() != http.StatusCreated {
+		slog.Debug("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode()), slog.String("response_body", string(responseBody)), slog.String("path", path))
 
 		var errs []error
 		// Try to parse the response body as a TMF error format or generic map
 		var errorResponse map[string]any
 		if jsonErr := json.Unmarshal(responseBody, &errorResponse); jsonErr == nil {
 			if reason, ok := errorResponse["reason"].(string); ok {
-				errs = append(errs, errl.Errorf("remote server returned status %d: %s", resp.StatusCode, reason))
+				errs = append(errs, errl.Errorf("remote server returned status %d: %s", resp.StatusCode(), reason))
 			}
 			if message, ok := errorResponse["message"].(string); ok {
 				errs = append(errs, errl.Errorf("remote server message: %s", message))
@@ -325,14 +390,14 @@ func (c *TMFClient) TMFCreate(objMap api.TMFObjectMap, headers map[string]string
 		}
 
 		if len(errs) == 0 {
-			errs = append(errs, errl.Errorf("unexpected status code: %d, response body: %s", resp.StatusCode, string(responseBody)))
+			errs = append(errs, errl.Errorf("unexpected status code: %d, response body: %s", resp.StatusCode(), string(responseBody)))
 		}
-		return nil, errs
+		return nil, resp.StatusCode(), errors.Join(errs...)
 	}
 
 	obj, err := api.NewTMFObjectMapFromBytes(resourceName, responseBody)
 	if err != nil {
-		return nil, []error{errl.Errorf("failed to bind request body: %w", err)}
+		return nil, resp.StatusCode(), errl.Errorf("failed to bind request body: %w", err)
 	}
 
 	validation := obj.Validate(resourceName)
@@ -341,50 +406,57 @@ func (c *TMFClient) TMFCreate(objMap api.TMFObjectMap, headers map[string]string
 		for _, vErr := range validation.Errors {
 			errs = append(errs, errl.Errorf("validation error on field '%s': %s (code: %s)", vErr.Field, vErr.Message, vErr.Code))
 		}
-		return nil, errs
+		return nil, resp.StatusCode(), errors.Join(errs...)
 	}
 
-	return obj, nil
+	return obj, resp.StatusCode(), nil
 
 }
 
 // TMFPatch updates an existing TMF object with the specified fields.
 // It returns the updated object and a list of errors if any.
-func (c *TMFClient) TMFPatch(id string, resourceName string, patchMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, []error) {
+// @param identityName: The name of the identity to use for the request.
+// @param id: The ID of the object to update.
+// @param resourceName: The name of the resource type to update.
+// @param patchMap: The object to update.
+// @param headers: The headers to send with the request. The authentication header is added automatically.
+// @return api.TMFObjectMap: The object updated by the remote server.
+// @return error: An error if the request fails.
+func (c *TMFClient) TMFPatch(identityName string, id string, resourceName string, patchMap api.TMFObjectMap, headers map[string]string) (api.TMFObjectMap, int, error) {
 
 	if id == "" {
-		return nil, []error{errl.Errorf("object ID is required for patch")}
+		return nil, -1, errl.Errorf("object ID is required for patch")
 	}
 
 	if resourceName == "" {
-		return nil, []error{errl.Errorf("object type is required")}
+		return nil, -1, errl.Errorf("object type is required")
 	}
-
-	// Make sure the object has "@schemaLocation" attribute set
-	patchMap["@schemaLocation"] = schemaLocation
 
 	requestBody, err := json.Marshal(patchMap)
 	if err != nil {
-		return nil, []error{errl.Errorf("failed to marshall object: %w", err)}
+		return nil, -1, errl.Errorf("failed to marshall object: %w", err)
 	}
 
 	path, err := config.ExternalUpstreamTMFPath(resourceName)
+	if err != nil {
+		return nil, -1, errl.Errorf("failed to get path prefix: %w", err)
+	}
 	path = fmt.Sprintf("%s/%s", path, id)
 
-	resp, responseBody, err := c.do("PATCH", path, requestBody, headers)
+	resp, responseBody, err := c.do(identityName, "PATCH", path, requestBody, headers)
 	if err != nil {
-		return nil, []error{errl.Errorf("remote server returned error: %w", err)}
+		return nil, -1, errl.Errorf("remote server returned error: %w", err)
 	}
 
-	if resp.StatusCode >= 300 {
-		slog.Error("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode), slog.String("response_body", string(responseBody)), slog.String("path", path))
+	if resp.StatusCode() >= 300 {
+		slog.Debug("unexpected status code from remote server", slog.Int("status_code", resp.StatusCode()), slog.String("response_body", string(responseBody)), slog.String("path", path))
 
 		var errs []error
 		// Try to parse the response body as a TMF error format or generic map
 		var errorResponse map[string]any
 		if jsonErr := json.Unmarshal(responseBody, &errorResponse); jsonErr == nil {
 			if reason, ok := errorResponse["reason"].(string); ok {
-				errs = append(errs, errl.Errorf("remote server returned status %d: %s", resp.StatusCode, reason))
+				errs = append(errs, errl.Errorf("remote server returned status %d: %s", resp.StatusCode(), reason))
 			}
 			if message, ok := errorResponse["message"].(string); ok {
 				errs = append(errs, errl.Errorf("remote server message: %s", message))
@@ -392,14 +464,14 @@ func (c *TMFClient) TMFPatch(id string, resourceName string, patchMap api.TMFObj
 		}
 
 		if len(errs) == 0 {
-			errs = append(errs, errl.Errorf("unexpected status code: %d, response body: %s", resp.StatusCode, string(responseBody)))
+			errs = append(errs, errl.Errorf("unexpected status code: %d, response body: %s", resp.StatusCode(), string(responseBody)))
 		}
-		return nil, errs
+		return nil, resp.StatusCode(), errors.Join(errs...)
 	}
 
 	obj, err := api.NewTMFObjectMapFromBytes(resourceName, responseBody)
 	if err != nil {
-		return nil, []error{errl.Errorf("failed to bind request body: %w", err)}
+		return nil, resp.StatusCode(), errl.Errorf("failed to bind request body: %w", err)
 	}
 
 	validation := obj.Validate(resourceName)
@@ -408,53 +480,43 @@ func (c *TMFClient) TMFPatch(id string, resourceName string, patchMap api.TMFObj
 		for _, vErr := range validation.Errors {
 			errs = append(errs, errl.Errorf("validation error on field '%s': %s (code: %s)", vErr.Field, vErr.Message, vErr.Code))
 		}
-		return nil, errs
+		return nil, resp.StatusCode(), errors.Join(errs...)
 	}
 
-	return obj, nil
+	return obj, resp.StatusCode(), nil
 
 }
 
 // do sends an HTTP request to the remote server.
 // It uses the BaseURL and PathPrefix for the server from the configuration.
-func (c *TMFClient) do(method, path string, body []byte, headers map[string]string) (*http.Response, []byte, error) {
+func (c *TMFClient) do(identityName, method, path string, body []byte, headers map[string]string) (*resty.Response, []byte, error) {
+
+	identity, ok := c.identities[identityName]
+	if !ok {
+		return nil, nil, errl.Errorf("identity %s not found", identityName)
+	}
 
 	url := fmt.Sprintf("%s%s", c.tmForumURL, path)
 
-	slog.Info("sending", slog.String("method", method), "url", url)
+	slog.Debug("sending", slog.String("method", method), "url", url)
 
-	var req *http.Request
-	var err error
+	req := c.restyClient.R().
+		SetHeader("Content-Type", "application/json").
+		SetHeader("Accept", "application/json").
+		SetAuthToken(identity.accessToken)
 
-	if body != nil {
-		req, err = http.NewRequest(method, url, bytes.NewReader(body))
-	} else {
-		req, err = http.NewRequest(method, url, nil)
+	if len(headers) > 0 {
+		req.SetHeaders(headers)
 	}
 
-	if err != nil {
-		return nil, nil, errl.Errorf("failed to create request for %s: %w", url, err)
+	if len(body) > 0 {
+		req.SetBody(body)
 	}
 
-	req.Header.Add("Content-Type", "application/json")
-	req.Header.Add("Accept", "application/json")
-	req.Header.Add("Authorization", "Bearer "+c.accessToken)
-
-	for key, value := range headers {
-		req.Header.Add(key, value)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := req.Execute(method, url)
 	if err != nil {
 		return nil, nil, errl.Errorf("error sending %s request to %s: %w", method, url, err)
 	}
 
-	defer resp.Body.Close()
-
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, nil, errl.Errorf("failed to read response body: %w", err)
-	}
-
-	return resp, responseBody, nil
+	return resp, resp.Bytes(), nil
 }
