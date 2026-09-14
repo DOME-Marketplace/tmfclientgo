@@ -1,9 +1,12 @@
 identities:
+  - name: "simpl1"
+    didkey: "did:key:zDnaek9hf761hzFqLFZvTntvhEKfYKiCPaQbV4uXifYV8eHw6"
+    privateKeyFile: "secrets/sbx/simpl1/didkey_priv.txt"
+    machineCredentialFile: "secrets/sbx/simpl1/lear_credential_machine.txt"
   - name: "customer1"
     didkey: "did:key:zDnaeajw3FmMgsGJxWggMLbXFgr7yoeTBKBsPAdErbLpSFLZt"
     privateKeyFile: "secrets/sbx/admin/sbx_didkey_priv.txt"
     machineCredentialFile: "secrets/sbx/admin/sbx_lear_credential_machine.txt"
 
 verifierURL: "https://verifier.dome-marketplace-sbx.org"
-credentialIssuancePath: "https://issuer.dome-marketplace-sbx.org/vci/v1/issuances"
 tmforumBaseUrl: "https://tmf.sbx.evidenceledger.eu"

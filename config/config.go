@@ -19,9 +19,6 @@ type Config struct {
 	// The verifier URL.
 	VerifierURL string `yaml:"verifierURL,omitempty"`
 
-	// The issuer credential issuance URL.
-	CredentialIssuancePath string `yaml:"credentialIssuancePath,omitempty"`
-
 	// The TMForum base URL.
 	TMForumBaseURL string `yaml:"tmforumBaseUrl,omitempty"`
 }
